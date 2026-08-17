@@ -1,0 +1,508 @@
+openapi: 3.0.3
+info:
+  title: Здоровье+ Appointments API (с Decision Trees решениями)
+  description: |
+    API для управления записями к врачам в мобильном приложении
+
+    **Версионирование:** Версия API включена в URL (/api/v1/).
+    При несовместимых изменениях создается новая версия (/api/v2/).
+
+    **Аутентификация:** Все endpoints требуют OAuth 2.0 token в header Authorization.
+
+    **Пагинация:** Используется offset-based пагинация с параметрами limit и offset.
+
+    **Идемпотентность:** POST запросы требуют header Idempotency-Key для защиты от дублирования.
+    - Формат: UUID (например, sagaId из SAGA orchestrator)
+    - TTL: 24 часа
+
+    **Rate Limiting:** (Decision Tree решение)
+    - /appointments (GET): 300 req/min per user
+    - /appointments (POST): 20 req/min per user (create appointment protection)
+    - /health: 10,000 req/min per IP (no limit for monitoring)
+
+    **Geo-Routing:** (Decision Tree решение)
+    - Requests автоматически маршрутизируются на nearest regional API Gateway
+    - Moscow (MSK): api.msk.zdorove.plus
+    - Saint-Petersburg (SPB): api.spb.zdorove.plus
+    - Ekaterinburg (EKB): api.ekb.zdorove.plus
+    - Novosibirsk (NSK): api.nsk.zdorove.plus
+    - Vladivostok (VVO): api.vvo.zdorove.plus
+    - Cloudflare автоматически определяет регион клиента и маршрутизирует запрос
+
+  version: 1.0.0
+  contact:
+    name: API Support
+    email: api-support@zdorove.plus
+
+servers:
+  - url: https://api.zdorove.plus/v1
+    description: Production (Cloudflare CDN + Geo-routing)
+  - url: https://api.msk.zdorove.plus/v1
+    description: Moscow Region (Primary)
+  - url: https://api.spb.zdorove.plus/v1
+    description: SPB Region (Replica)
+  - url: https://staging-api.zdorove.plus/v1
+    description: Staging
+  - url: http://localhost:8080/api/v1
+    description: Local Development
+
+paths:
+  /health:
+    get:
+      summary: Health Check endpoint (Decision Tree solution)
+      description: |
+        Проверяет здоровье API Gateway и зависимостей.
+
+        **Используется:**
+        - Load Balancer для определения живого инстанса
+        - Kubernetes для health-based pod restart
+        - Monitoring systems для alerting
+
+        **Rate Limit:** 10,000 req/min per IP (no rate limiting for monitoring)
+      operationId: getHealth
+      tags:
+        - Health
+      security: []  # No auth required for health checks
+      responses:
+        '200':
+          description: |
+            API Gateway и все зависимости здоровы
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ healthy, degraded, unhealthy ]
+                    description: |
+                      - healthy: все компоненты работают нормально
+                      - degraded: некоторые зависимости медленные (> 5s)
+                      - unhealthy: критичные зависимости недоступны
+                  version:
+                    type: string
+                    description: API version (e.g., "1.0.0")
+                  timestamp:
+                    type: string
+                    format: date-time
+                    description: When health check was performed
+                  checks:
+                    type: object
+                    description: Status of individual components
+                    properties:
+                      database:
+                        type: string
+                        enum: [ OK, SLOW, UNAVAILABLE ]
+                      cache:
+                        type: string
+                        enum: [ OK, SLOW, UNAVAILABLE ]
+                      message_bus:
+                        type: string
+                        enum: [ OK, SLOW, UNAVAILABLE ]
+                      idp:
+                        type: string
+                        enum: [ OK, SLOW, CIRCUIT_OPEN ]
+                      payment_gateway:
+                        type: string
+                        enum: [ OK, SLOW, CIRCUIT_OPEN ]
+              example:
+                status: healthy
+                version: "1.0.0"
+                timestamp: "2024-02-15T14:30:00Z"
+                checks:
+                  database: OK
+                  cache: OK
+                  message_bus: OK
+                  idp: OK
+                  payment_gateway: OK
+
+  /appointments:
+    get:
+      summary: Получить список предстоящих записей пациента
+      description: |
+        Возвращает список всех предстоящих записей к врачам для авторизованного пациента.
+
+        **Rate Limit:** 300 req/min per user (Cloudflare edge rate limiting)
+
+        **Особенности:**
+        - Только записи в статусе "upcoming" или "confirmed"
+        - Сортировка по дате приема (ascending)
+        - Поддерживает фильтрацию по статусу
+        - Поддерживает пагинацию (limit и offset)
+        - Кеширование в Redis (1-6 часов TTL)
+
+      operationId: getAppointments
+      tags:
+        - Appointments
+
+      security:
+        - OAuth2: [ appointments:read ]
+
+      parameters:
+        - name: status
+          in: query
+          description: Фильтр по статусу записи
+          schema:
+            type: string
+            enum: [ upcoming, confirmed, completed, cancelled ]
+            default: upcoming
+
+        - name: limit
+          in: query
+          description: Максимальное количество записей (1-100, default 20)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+
+        - name: offset
+          in: query
+          description: Смещение от начала списка (default 0)
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+
+      responses:
+        '200':
+          description: Успешно получен список записей
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Appointment'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+
+        '401':
+          description: |
+            Unauthorized (Decision Tree solution)
+
+            Возвращается если:
+            - Access token отсутствует или невалиден
+            - Access token истек (exp claim in past)
+            - Scopes недостаточны (не включает appointments:read)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum: [ UNAUTHORIZED, INVALID_TOKEN, INSUFFICIENT_SCOPES ]
+                      message:
+                        type: string
+                        example: "Invalid or expired access token"
+
+        '429':
+          description: |
+            Rate Limit Exceeded (Decision Tree solution)
+
+            Возвращается если превышен лимит 300 req/min per user
+            Cloudflare edge level rate limiting срабатывает ДО API Gateway
+          headers:
+            RateLimit-Limit:
+              schema:
+                type: integer
+              description: Rate limit threshold
+            RateLimit-Remaining:
+              schema:
+                type: integer
+              description: Requests remaining in current window
+            RateLimit-Reset:
+              schema:
+                type: integer
+              description: Unix timestamp when limit resets
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait before retrying
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum: [ RATE_LIMIT_EXCEEDED ]
+                      message:
+                        type: string
+                        example: "Too many requests. Please try again later."
+                      retry_after:
+                        type: integer
+                        example: 60
+
+    post:
+      summary: Создать новую запись к врачу (Decision Tree solution)
+      description: |
+        Создает новую запись к врачу.
+
+        **Идемпотентность (Decision Tree решение):**
+        - ОБЯЗАТЕЛЕН header Idempotency-Key
+        - Формат: UUID (из SAGA orchestrator, e.g., sagaId)
+        - Если повторный запрос с ТЕМ ЖЕ ключом → вернется результат первого запроса
+        - TTL idempotency log: 24 часа
+        - Запрос БЕЗ Idempotency-Key → возвращается 400 Bad Request
+
+        **Rate Limit:** 20 req/min per user (create protection)
+
+        **Процесс:**
+        1. API Gateway проверяет Idempotency-Key
+        2. Если ключ найден в idempotency_log → вернуть результат (не выполнять SAGA)
+        3. Если ключ новый → запустить SAGA orchestration
+        4. SAGA выполняет: reserve_slot → check_policy → process_payment → finalize_appointment
+        5. Если ошибка → компенсирующие транзакции в обратном порядке
+
+      operationId: createAppointment
+      tags:
+        - Appointments
+
+      security:
+        - OAuth2: [ appointments:write ]
+
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: |
+            Unique UUID для защиты от дублирования запросов
+
+            Пример: sagaId из SAGA orchestrator
+
+            Если запрос вызовет timeout, повторите с ТЕМ ЖЕ ключом → получите результат первого запроса
+          schema:
+            type: string
+            format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ doctor_id, slot_id, patient_id, amount ]
+              properties:
+                doctor_id:
+                  type: string
+                  description: ID врача
+                slot_id:
+                  type: string
+                  description: ID доступного слота
+                patient_id:
+                  type: string
+                  description: ID пациента
+                amount:
+                  type: number
+                  format: decimal
+                  description: Стоимость приема в рублях
+            example:
+              doctor_id: "doctor_123"
+              slot_id: "slot_456"
+              patient_id: "patient_789"
+              amount: 500.00
+
+      responses:
+        '200':
+          description: |
+            Запись успешно создана
+
+            **Гарантии (Decision Tree):**
+            - Слот зарезервирован ровно один раз (даже если retry)
+            - Платеж обработан ровно один раз (idempotency_key гарантирует)
+            - Компенсирующие транзакции выполнены, если ошибка на любом шаге
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    type: object
+                    properties:
+                      appointment_id:
+                        type: string
+                        example: "appt_12345"
+                      status:
+                        type: string
+                        enum: [ RESERVED, CONFIRMED ]
+                      doctor_id:
+                        type: string
+                      appointment_date:
+                        type: string
+                        format: date-time
+                      amount_charged:
+                        type: number
+                        format: decimal
+                      payment_id:
+                        type: string
+                        description: Платежный ID (idempotent key used)
+
+        '400':
+          description: |
+            Bad Request (Decision Tree validation)
+
+            Возвращается если:
+            - Idempotency-Key отсутствует (ОБЯЗАТЕЛЕН)
+            - Idempotency-Key не валиден (не UUID)
+            - Required fields отсутствуют
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum: [ MISSING_IDEMPOTENCY_KEY, INVALID_REQUEST ]
+                      message:
+                        type: string
+
+        '402':
+          description: |
+            Payment Required (Decision Tree compensation)
+
+            Платеж не прошел, запись отменена, компенсирующие транзакции выполнены
+
+            **Гарантии:**
+            - Slot reservation отменен (отпущен для других пациентов)
+            - Никакие деньги не снято (платеж DECLINED, не CAPTURED)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum: [ PAYMENT_DECLINED ]
+                      message:
+                        type: string
+                        example: "Payment declined. Appointment cancelled and slot released."
+
+        '429':
+          description: |
+            Rate Limit Exceeded (Decision Tree protection)
+
+            20 req/min per user (create protection to prevent slot hoarding)
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+
+        '500':
+          description: |
+            Internal Server Error (Decision Tree compensation)
+
+            Даже при 500 ошибке:
+            - Если платеж был обработан → выполнен refund (compensating transaction)
+            - Если slot был зарезервирован → отменен (compensating transaction)
+            - Клиент получает гарантию: "Платеж возвращен, запись отменена"
+
+            **Гарантии SAGA pattern:**
+            - At-least-once delivery эventов для компенсаций
+            - Idempotency для каждой компенсирующей транзакции
+            - Dead Letter Queue если компенсация не удалась 3 раза
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum: [ INTERNAL_ERROR ]
+                      message:
+                        type: string
+                        example: "Confirmation failed. Payment refunded to your card (1-3 days)."
+
+components:
+  schemas:
+    Appointment:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Unique appointment ID
+        doctor_name:
+          type: string
+        specialty:
+          type: string
+        appointment_date:
+          type: string
+          format: date-time
+        appointment_location:
+          type: string
+        status:
+          type: string
+          enum: [ upcoming, confirmed, completed, cancelled ]
+        created_at:
+          type: string
+          format: date-time
+
+    Pagination:
+      type: object
+      properties:
+        limit:
+          type: integer
+        offset:
+          type: integer
+        total:
+          type: integer
+        has_more:
+          type: boolean
+
+  securitySchemes:
+    OAuth2:
+      type: oauth2
+      flows:
+        authorizationCode:
+          authorizationUrl: https://auth.zdorove.plus/oauth/authorize
+          tokenUrl: https://auth.zdorove.plus/oauth/token
+          scopes:
+            appointments:read: Read appointments
+            appointments:write: Create/update appointments
+            appointments:delete: Cancel appointments
+            profile:read: Read user profile
+
+tags:
+  - name: Health
+    description: Health check endpoints (Decision Tree solution)
+  - name: Appointments
+    description: Appointment management with SAGA orchestration and idempotency

@@ -1,0 +1,96 @@
+@startuml target-architecture
+!include <C4/C4_Context>
+
+title Целевая архитектура "Здоровье+" — C4 Level 1 (Context Diagram + Decision Trees Implementation)
+
+Person(patient, "Пациент", "OAuth 2.0 PKCE (mobile)")
+Person(doctor, "Врач", "OAuth 2.0 (web/desktop)")
+Person(lab_tech, "Лаборант", "Basic Auth (legacy)")
+
+System_Boundary(cdn_protection, "Cloudflare (CDN + DDoS + WAF)") {
+    System(cloudflare, "Cloudflare Edge", "DDoS Protection (Layer 3-7)\nWAF (OWASP Top 10)\nRate Limiting (edge level)\nGeo-routing + CDN caching\nCertificate + TLS 1.2+")
+}
+
+System_Boundary(healthcare_system, "ИТ-ландшафт Здоровье+ (5 Regional Clusters)") {
+    System(mobile_app, "Мобильное приложение", "iOS/Android\nAuth: OAuth 2.0 PKCE\nStorage: local cache (doctors, services)")
+
+    System(cache_mobile, "Cache Layer (Redis Cluster)", "Vitrine (витрины)\nAuth: Service-to-service JWT\nData: doctors, services, top-10 schedule\nTTL: 1-6 hours\nHA: 3-node cluster + Sentinel")
+
+    System(api_gateway, "API Gateway (Regional)", "REST API (MSK, SPB, EKB, NSK, VVO)\nAuth: OAuth 2.0 Bearer (JWT)\nRate Limiting (per-endpoint)\nHealth Checks: GET /health\nHorizontal Scaling: 10-100 replicas")
+
+    System(idp_server, "Identity Provider (IDP)", "Auth Server (Moscow Primary)\nAuth: OAuth 2.0 (PKCE, Authorization Code)\nToken: JWT (RS256)\nScope management\nCircuit Breaker: 95% threshold (NEW)\nRetry: 2 attempts")
+
+    System(schedule_service, "Schedule Service", "Java/REST (Sharded PostgreSQL)\nAuth: Service-to-service JWT\nOps: appointment booking, SAGA\nSharding: by doctor_id (10-20 shards)\nCache: top-10 doctors (30%)\nScaling: 50k RPS")
+
+    System_Boundary(db_sharding, "Database Sharding Layer") {
+        System(shard_0, "Shard 0", "Doctor IDs: 0-999\nPrimary + 2 Read Replicas\nWrite/Read split")
+        System(shard_1, "Shard 1", "Doctor IDs: 1000-1999\nPrimary + 2 Read Replicas")
+        System(shard_n, "Shard N", "Doctor IDs: 2000+\nPrimary + 2 Read Replicas\n(consistent hashing)")
+    }
+
+    System(crm_service, "CRM Service", "Java/REST (PostgreSQL)\nAuth: Service-to-service JWT\nOps: patients, history, doctors vitrine\nSOT: doctors, services")
+
+    System(corruption_layer, "Anti-corruption Layer", "Data transformation\nAuth: Service-to-service JWT\nOps: 1С → CRM domain mapping\nResilience: Circuit Breaker (80%)\nFallback: local DB cache")
+
+    System(policy_system, "1С Полисы", "Legacy (1C Enterprise)\nAuth: Basic auth / API key\nOps: policy check (READ-ONLY)\nTimeout: 2s, Retries: 2")
+
+    System(lis_system, "LIS System", "SOAP/REST\nAuth: API key / Basic auth\nOps: lab results (polling adapter)\nPattern: At-least-once delivery")
+
+    System(payment_gateway, "Payment Gateway", "Stripe/Yandex\nAuth: API key + TLS 1.2\nOps: charge processing\nSecurity: idempotency keys")
+
+    System(notification_service, "Notification Service", "RabbitMQ + workers\nAuth: Service-to-service JWT\nOps: email, SMS, push (Firebase)")
+
+    System(event_bus, "Message Bus (RabbitMQ)", "Event streaming\nAuth: Service-to-service (shared secret)\nOps: persistent queue, SAGA, deduplication\nGuarantee: at-least-once")
+
+    System(api_docs, "API Documentation", "OpenAPI 3.0\nAuth: OAuth 2.0 flows (Swagger UI)\nSDK generation")
+}
+
+System_Ext(external_payment, "Payment networks", "Visa, Mastercard, Яндекс.Касса")
+System_Ext(notification_channels, "Notification providers", "Email, SMS, FCM (Firebase)")
+
+Rel(patient, mobile_app, "Login", "OAuth 2.0 PKCE redirect")
+Rel(mobile_app, idp_server, "1. Auth request", "OAuth /authorize")
+Rel(idp_server, mobile_app, "2. Redirect with code", "code + state")
+Rel(mobile_app, idp_server, "3. Exchange code for token", "POST /token (code + code_verifier)")
+Rel(idp_server, mobile_app, "4. access_token", "JWT (RS256, 1h expiry)")
+
+Rel(mobile_app, cache_mobile, "5. Check vitrine cache", "Redis GET (local doctors)")
+Rel(mobile_app, cloudflare, "6. Send request", "HTTPS + Bearer {access_token}")
+Rel(cloudflare, api_gateway, "7. Forward (if not cached)", "Geo-routing to nearest region")
+
+Rel(doctor, idp_server, "Login", "OAuth 2.0 (web browser)")
+Rel(doctor, crm_service, "View data", "HTTPS + Bearer {JWT}")
+
+Rel(lab_tech, lis_system, "Enter results", "Basic Auth / API key")
+
+Rel(schedule_service, shard_0, "Route by doctor_id hash", "Consistent hashing\nWrite: Primary\nRead: Replicas")
+Rel(schedule_service, shard_1, "Route by doctor_id hash", "Consistent hashing")
+Rel(schedule_service, shard_n, "Route by doctor_id hash", "Consistent hashing")
+
+Rel(api_gateway, idp_server, "Validate JWT", "Verify signature (RS256) + expiry")
+Rel(api_gateway, schedule_service, "7. Book appointment", "HTTPS + Service JWT")
+Rel(api_gateway, crm_service, "8. Get patient info", "HTTPS + Service JWT")
+Rel(api_gateway, cache_mobile, "9. Invalidate on change", "Event-driven purge")
+
+Rel(api_gateway, corruption_layer, "10. Check policy", "HTTPS + Service JWT + CB(80%,2s)")
+Rel(corruption_layer, policy_system, "11. Query 1С", "REST/SOAP + Basic Auth")
+Rel(policy_system, corruption_layer, "12. Transform response", "Anti-corruption mapping")
+Rel(corruption_layer, crm_service, "13. Update local copy", "HTTPS + Service JWT")
+
+Rel(api_gateway, payment_gateway, "14. Process payment", "HTTPS + API key + TLS 1.2")
+Rel(payment_gateway, external_payment, "15. Card processing", "Encrypted PCI-compliant")
+
+Rel(schedule_service, event_bus, "16. Publish event", "AMQP + shared secret")
+Rel(crm_service, event_bus, "17. Publish event", "AMQP + shared secret")
+Rel(lis_system, event_bus, "18. Adapter → publish", "AMQP + shared secret")
+
+Rel(event_bus, notification_service, "19. Subscribe events", "AMQP consumer")
+Rel(event_bus, crm_service, "20. Lab results", "AMQP consumer")
+Rel(event_bus, cache_mobile, "21. Invalidate vitrine", "AMQP event")
+
+Rel(notification_service, notification_channels, "22. Send", "SMTP/SMS/HTTP")
+
+Rel(api_docs, api_gateway, "23. Swagger UI", "OpenAPI 3.0 spec")
+
+SHOW_LEGEND()
+@enduml

@@ -1,0 +1,141 @@
+@startuml saga-sequence-diagrams
+participant MobileApp as app
+participant APIGateway as gateway
+participant Orchestrator as orch
+participant ScheduleService as schedule
+participant PolicyService as policy
+participant PaymentGateway as payment
+participant Database as db
+participant MessageBus as bus
+
+== SAGA: Appointment Booking ==
+
+app -> gateway: POST /appointments\nIdempotency-Key: sagaId
+activate gateway
+gateway -> orch: Start SAGA
+activate orch
+
+== Step 1: Reserve Slot (Idempotency) ==
+orch -> schedule: reserve_slot(doctor_id, date_time)\nIdempotency-Key: sagaId_slot
+activate schedule
+
+alt Idempotency-Hit
+  schedule --> orch: 200 OK [cached result]
+else Slot-Available
+  schedule -> db: INSERT slot_reservation
+  db --> schedule: OK
+  schedule --> orch: 200 OK {slot_id}
+else Slot-Unavailable
+  schedule --> orch: 409 Conflict
+  orch --> gateway: 409 Conflict
+  gateway --> app: Slot is booked
+  deactivate app
+  deactivate gateway
+  deactivate orch
+  deactivate schedule
+end
+
+deactivate schedule
+
+== Step 2: Check Policy (Circuit Breaker 80%) ==
+orch -> policy: check_policy(patient_id)\nIdempotency-Key: sagaId_policy
+activate policy
+
+alt Circuit-Breaker-OPEN
+  policy --> orch: 400 CB Open
+  orch -> schedule: COMP: cancel_slot
+  activate schedule
+  schedule -> db: DELETE slot
+  db --> schedule: OK
+  schedule --> orch: OK
+  deactivate schedule
+  orch --> gateway: 400 Error
+  gateway --> app: Policy check failed
+  deactivate gateway
+  deactivate orch
+else Policy-Valid
+  policy --> orch: 200 OK
+else Policy-Invalid
+  policy --> orch: 400 Invalid
+  orch -> schedule: COMP: cancel_slot
+  activate schedule
+  schedule -> db: DELETE slot
+  db --> schedule: OK
+  schedule --> orch: OK
+  deactivate schedule
+  orch --> gateway: 400 Error
+  gateway --> app: Policy invalid
+  deactivate gateway
+  deactivate orch
+end
+
+deactivate policy
+
+== Step 3: Process Payment (Idempotency CRITICAL) ==
+orch -> payment: charge(amount, card)\nIdempotency-Key: sagaId_payment
+activate payment
+
+alt Idempotency-Hit
+  payment --> orch: 200 OK [NO DOUBLE CHARGE]
+else Payment-Success
+  payment -> payment: Call Stripe/Yandex
+  payment --> orch: 200 OK {txn_id}
+else Payment-Timeout
+  payment --> orch: 504 Timeout
+  orch -> payment: Retry + Same Key
+  payment --> orch: 200 OK [already captured]
+else Payment-Declined
+  payment --> orch: 402 Declined
+  orch -> schedule: COMP: cancel_slot
+  activate schedule
+  schedule -> db: DELETE slot
+  db --> schedule: OK
+  schedule --> orch: OK
+  deactivate schedule
+  orch --> gateway: 402 Error
+  gateway --> app: Card declined
+  deactivate gateway
+  deactivate orch
+end
+
+deactivate payment
+
+== Step 4: Finalize Appointment ==
+orch -> db: INSERT appointment
+activate db
+
+alt Success
+  db --> orch: 200 OK {appt_id}
+else DB-Error
+  db --> orch: 500 Error
+  orch -> payment: COMP2: refund
+  activate payment
+  payment --> orch: OK
+  deactivate payment
+  orch -> schedule: COMP1: cancel_slot
+  activate schedule
+  schedule -> db: DELETE slot
+  db --> schedule: OK
+  schedule --> orch: OK
+  deactivate schedule
+  orch --> gateway: 500 Error
+  gateway --> app: Error - refund issued
+  deactivate gateway
+  deactivate orch
+end
+
+deactivate db
+
+== Step 5: Publish Event (At-Least-Once) ==
+orch -> bus: publish(appointment_created)
+activate bus
+bus --> orch: 200 OK
+
+== Success ==
+orch --> gateway: 200 OK {appt_id}
+gateway --> app: Appointment confirmed
+deactivate gateway
+deactivate orch
+deactivate bus
+
+@enduml
